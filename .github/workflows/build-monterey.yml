@@ -1,15 +1,15 @@
 
-name: Build HPEngine for Intel Mac
+name: HPEngine - macOS Intel only
 
 on:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: macos-13
 
     steps:
-      - name: Get source code
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install .NET SDK
@@ -17,15 +17,15 @@ jobs:
         with:
           dotnet-version: '11.0.x'
 
-      - name: Build macOS Intel version
+      - name: Build macOS x64
         run: |
           chmod +x hpengine/packaging/publish.sh
-          sh hpengine/packaging/publish.sh \
+          bash hpengine/packaging/publish.sh \
             --out .artifacts/hpengine-packages osx-x64
 
-      - name: Upload compiled files
+      - name: Upload macOS Intel package
         uses: actions/upload-artifact@v4
         with:
-          name: HPEngine-Monterey-Intel
+          name: HPEngine-macOS-Intel
           path: .artifacts/hpengine-packages/
           if-no-files-found: error
