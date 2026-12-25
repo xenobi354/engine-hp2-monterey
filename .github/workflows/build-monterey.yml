@@ -83,6 +83,22 @@ jobs:
           export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"   # run_all.sh needs timeout
           sh hpengine/tests/run_all.sh
 
+      - name: Lighter graphics for Intel Iris (no Retina, no MSAA)
+        run: |
+          python3 - <<'PY'
+          def replace(path, old, new):
+              s = open(path, "rb").read()
+              if old.encode() not in s:
+                  raise SystemExit(f"{path}: expected text not found: {old}")
+              open(path, "wb").write(s.replace(old.encode(), new.encode()))
+          # 1x window: macOS scales it up, a quarter of the pixels on a Retina screen
+          replace("hpengine/SdlRenderer.cs", " | SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY", "")
+          replace("hpengine/Hp3/Hp3Game.cs", " | SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY", "")
+          # defaults when the game's settings have no such key: MSAA 8x -> off, anisotropy 16x -> 2x
+          replace("HP1.Core/Runtime/World/UEConfig.cs", ": 8;\n", ": 1;\n") if b": 8;\n" in open("HP1.Core/Runtime/World/UEConfig.cs", "rb").read() else replace("HP1.Core/Runtime/World/UEConfig.cs", ": 8;\r\n", ": 1;\r\n")
+          replace("HP1.Core/Runtime/World/UEConfig.cs", "if (!int.TryParse(raw, out int v)) return 16;", "if (!int.TryParse(raw, out int v)) return 2;")
+          PY
+
       - name: Publish HPEngine (osx-x64, self-contained)
         run: sh hpengine/packaging/publish.sh --out "$RUNNER_TEMP/pkg" osx-x64
 
@@ -311,4 +327,65 @@ jobs:
         with:
           name: HPEngine-Monterey-x64
           path: ${{ runner.temp }}/HPEngine-Monterey-x64.tar.gz
+          if-no-files-found: error
+
+      # The graphical Launcher, ported to macOS 12. Kept last, so a failure here still leaves the artifact above.
+      - name: Build the Launcher for macOS 12
+        run: |
+          python3 - <<'PY'
+          p = "launcher/Launcher.swift"
+          s = open(p, encoding="utf-8").read()
+          def replace(old, new, count=1):
+              global s
+              if s.count(old) != count:
+                  raise SystemExit(f"expected {count} x {old!r}, found {s.count(old)}")
+              s = s.replace(old, new)
+          # macOS 13-only SwiftUI
+          replace(".windowResizability(.contentSize)", "")
+          replace("ScrollView(.vertical) {\n        popupItems(pop)", "ScrollView(.vertical, showsIndicators: false) {\n        popupItems(pop)")
+          replace(".scrollIndicators(.never).scrollDisabled(height == nil)", "")
+          replace(".foregroundStyle(p.accent).fontWeight(.semibold)", ".font(.body.weight(.semibold)).foregroundStyle(p.accent)", 2)
+          # no self-update: it would install the official Launcher, which needs Ventura
+          replace("func checkForUpdate(manual: Bool = false) {\n", "func checkForUpdate(manual: Bool = false) {\n    if Launcher.version.count >= 0 { return }\n")
+          open(p, "w", encoding="utf-8").write(s)
+          PY
+          V=$(cat launcher/VERSION)
+          APP="$RUNNER_TEMP/launcher/HPEngine Launcher.app"
+          R="$APP/Contents/Resources"
+          mkdir -p "$APP/Contents/MacOS" "$R/shots"
+          xcrun swiftc -O -parse-as-library -target x86_64-apple-macos12.0 launcher/Launcher.swift -o "$APP/Contents/MacOS/Launcher"
+          cp -R "$RUNNER_TEMP/pkg/HPEngine-osx-x64" "$R/HPEngine-x64"
+          cp launcher/fonts/CormorantGaramond-Bold.ttf "$R/"
+          cp launcher/fonts/OFL.txt "$R/CormorantGaramond-OFL.txt"
+          cp launcher/shots/*.jpg "$R/shots/"
+          xcrun swift launcher/icon.swift "$RUNNER_TEMP/AppIcon.iconset"
+          iconutil -c icns "$RUNNER_TEMP/AppIcon.iconset" -o "$R/AppIcon.icns"
+          cat > "$APP/Contents/Info.plist" <<PL
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>Launcher</string>
+          <key>CFBundleIconFile</key><string>AppIcon</string>
+          <key>CFBundleIdentifier</key><string>io.github.hpengine.launcher.monterey</string>
+          <key>CFBundleName</key><string>HPEngine Launcher</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>${V%%-*}</string>
+          <key>HPEngineVersion</key><string>$V</string>
+          <key>HPEngineHp2</key><true/>
+          <key>HPEngineHp3</key><true/>
+          <key>LSMinimumSystemVersion</key><string>12.0</string>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PL
+          find "$R" -type f \( -perm -u+x -o -name '*.dylib' \) -exec codesign --force -s - {} \;
+          codesign --force --deep -s - "$APP"
+          python3 "$RUNNER_TEMP/check.py" "$APP" "$RUNNER_TEMP/sdk/MacOSX12.0.sdk"
+          plutil -lint "$APP/Contents/Info.plist"
+          "$APP/Contents/MacOS/Launcher" --runtime-path
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/HPEngine-Launcher-Monterey.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HPEngine-Launcher-Monterey
+          path: ${{ runner.temp }}/HPEngine-Launcher-Monterey.zip
           if-no-files-found: error
