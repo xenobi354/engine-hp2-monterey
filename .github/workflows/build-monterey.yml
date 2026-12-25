@@ -347,6 +347,21 @@ jobs:
           replace(".foregroundStyle(p.accent).fontWeight(.semibold)", ".font(.body.weight(.semibold)).foregroundStyle(p.accent)", 2)
           # no self-update: it would install the official Launcher, which needs Ventura
           replace("func checkForUpdate(manual: Bool = false) {\n", "func checkForUpdate(manual: Bool = false) {\n    if Launcher.version.count >= 0 { return }\n")
+          # one long concatenation the type checker gives up on: the same string, in typed parts
+          a = s.index('return "slots=" + slots.map')
+          end = 'slots.compactMap(\\.thumb).joined(separator: ",")'
+          b = s.index(end, a) + len(end)
+          s = s[:a] + r"""let slotList: [String] = slots.map { s -> String in
+              let used: Int = s.used ? 1 : 0
+              return "\(s.n):\(s.dir):\(used)"
+            }
+            let slotText: String = slotList.joined(separator: ";")
+            let dirText: String = fs.dirs.joined(separator: ",")
+            let clearText: String = cleared.joined(separator: ",")
+            let thumbs: [String] = slots.compactMap { $0.thumb }
+            let thumbText: String = thumbs.joined(separator: ",")
+            let parts: [String] = ["slots=", slotText, "|mkdir=", dirText, "|clear=", clearText, "|thumb=", thumbText]
+            return parts.joined()""" + s[b:]
           open(p, "w", encoding="utf-8").write(s)
           PY
           V=$(cat launcher/VERSION)
