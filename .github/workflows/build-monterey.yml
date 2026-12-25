@@ -50,6 +50,25 @@ jobs:
               replace(p, ">net11.0<", ">net10.0<")
           # C# 14 (.NET 10 SDK) would pick the ReadOnlySpan overload for a byte[] here.
           replace("hpengine/SdlRenderer.cs", "Cast<byte, uint>(rgba);", "Cast<byte, uint>(rgba.AsSpan());")
+          # SDL_GPU refuses Metal GPUs below "Mac2" unless asked: allow "Mac1" (older Intel Macs). SDL's condition
+          # for this is that the program writes no sRGB textures; HPEngine renders to UNORM.
+          replace("hpengine/SdlShaders.cs", "        // First device-supported format with a blob; 0 means none.",
+              """        public static unsafe SDL_GPUDevice* CreateDevice()
+                  {
+                      var p = SDL3.SDL_CreateProperties();
+                      SDL3.SDL_SetBooleanProperty(p, SDL3.SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false);
+                      SDL3.SDL_SetBooleanProperty(p, SDL3.SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+                      SDL3.SDL_SetBooleanProperty(p, SDL3.SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
+                      SDL3.SDL_SetBooleanProperty(p, SDL3.SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
+                      SDL3.SDL_SetBooleanProperty(p, SDL3.SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN, true);
+                      var device = SDL3.SDL_CreateGPUDeviceWithProperties(p);
+                      SDL3.SDL_DestroyProperties(p);
+                      return device;
+                  }
+
+                  // First device-supported format with a blob; 0 means none.""")
+          replace("hpengine/SdlRenderer.cs", "SDL_CreateGPUDevice(Shaders.Supported, false, (byte*)null)", "Shaders.CreateDevice()")
+          replace("hpengine/Hp3/UE2GpuDevice.cs", "SDL_CreateGPUDevice(Shaders.Supported, false, (byte*)null)", "Shaders.CreateDevice()")
           # innoextract and its static libraries
           replace("launcher/third_party.sh", "MACOSX_DEPLOYMENT_TARGET=13.0", "MACOSX_DEPLOYMENT_TARGET=12.0")
           replace("launcher/third_party.sh", "-mmacosx-version-min=13.0", "-mmacosx-version-min=12.0")
