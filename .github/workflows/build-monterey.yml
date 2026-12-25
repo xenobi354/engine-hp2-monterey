@@ -1,31 +1,295 @@
-
-name: HPEngine - macOS Intel only
+# HPEngine 1.4.5 for macOS Monterey 12.x, Intel x86_64 (osx-x64 only). Manual start only.
+# Builds upstream https://github.com/artemnikonov/hpengine (GPL-3.0-or-later) at a pinned commit with these changes:
+#   .NET 11 -> .NET 10 (.NET 11 native libraries are built for macOS 14), one C# fix needed by the .NET 10 compiler,
+#   innoextract deployment target 13.0 -> 12.0, .command scripts instead of the Ventura-only Launcher.
+name: monterey
 
 on:
   workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run the upstream tests that need no game files
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
-  build:
-    runs-on: macos-13
-
+  osx-x64:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
-      - name: Checkout
+      - name: Get the HPEngine sources
         uses: actions/checkout@v4
-
-      - name: Install .NET SDK
-        uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '11.0.x'
+          repository: artemnikonov/hpengine
+          ref: 0322bb8757e156e13a181881008635b4410a7ff5
 
-      - name: Build macOS x64
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Apply the Monterey changes
         run: |
-          chmod +x hpengine/packaging/publish.sh
-          bash hpengine/packaging/publish.sh \
-            --out .artifacts/hpengine-packages osx-x64
+          python3 - <<'PY'
+          import glob
 
-      - name: Upload macOS Intel package
-        uses: actions/upload-artifact@v4
+          def replace(path, old, new):
+              s = open(path, "rb").read()
+              if old.encode() not in s:
+                  raise SystemExit(f"{path}: expected text not found: {old}")
+              open(path, "wb").write(s.replace(old.encode(), new.encode()))
+
+          projects = ["hpengine/HPEngine.csproj", "HP1.Core/HP1.Core.csproj", "launcher/HP1Setup/HP1Setup.csproj"]
+          for p in projects + glob.glob("hpengine/tests/*/*.csproj"):
+              replace(p, ">net11.0<", ">net10.0<")
+          # C# 14 (.NET 10 SDK) would pick the ReadOnlySpan overload for a byte[] here.
+          replace("hpengine/SdlRenderer.cs", "Cast<byte, uint>(rgba);", "Cast<byte, uint>(rgba.AsSpan());")
+          # innoextract and its static libraries
+          replace("launcher/third_party.sh", "MACOSX_DEPLOYMENT_TARGET=13.0", "MACOSX_DEPLOYMENT_TARGET=12.0")
+          replace("launcher/third_party.sh", "-mmacosx-version-min=13.0", "-mmacosx-version-min=12.0")
+          replace("launcher/third_party.sh", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0", "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0")
+          PY
+          git diff --stat
+
+      - name: Tests without game files
+        if: ${{ inputs.run_tests }}
+        run: |
+          brew list coreutils >/dev/null 2>&1 || brew install coreutils
+          export PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"   # run_all.sh needs timeout
+          sh hpengine/tests/run_all.sh
+
+      - name: Publish HPEngine (osx-x64, self-contained)
+        run: sh hpengine/packaging/publish.sh --out "$RUNNER_TEMP/pkg" osx-x64
+
+      - name: Publish HP1Setup
+        run: |
+          dotnet publish launcher/HP1Setup/HP1Setup.csproj -c Release -r osx-x64 --self-contained true \
+            -p:PublishSingleFile=true -p:PublishTrimmed=true -p:Version="$(cat launcher/VERSION)" \
+            -p:DebugType=none -p:DebugSymbols=false -p:PathMap="$PWD=/_/" -o "$RUNNER_TEMP/setup"
+          cp "$RUNNER_TEMP/setup/HP1Setup" "$RUNNER_TEMP/pkg/HPEngine-osx-x64/"
+
+      - uses: actions/cache@v4
         with:
-          name: HPEngine-macOS-Intel
-          path: .artifacts/hpengine-packages/
+          path: .artifacts/tools-cache
+          key: tools-osx-x64-min12-${{ hashFiles('launcher/third_party.sh') }}
+
+      - name: Build innoextract for macOS 12
+        run: |
+          sh launcher/third_party.sh osx-x64 "$RUNNER_TEMP/pkg/HPEngine-osx-x64"
+          sh hpengine/packaging/publish.sh --check "$RUNNER_TEMP/pkg/HPEngine-osx-x64" osx-x64
+
+      - name: Check every binary against the macOS 12.0 SDK
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/sdk.tar.xz" https://github.com/joseluisq/macosx-sdks/releases/download/12.0/MacOSX12.0.sdk.tar.xz
+          echo "ac07f28c09e6a3b09a1c01f1535ee71abe8017beaedd09181c8f08936a510ffd  $RUNNER_TEMP/sdk.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar -xJf "$RUNNER_TEMP/sdk.tar.xz" -C "$RUNNER_TEMP/sdk"
+          cat > "$RUNNER_TEMP/check.py" <<'PY'
+          # Fails if a Mach-O in the package: is not x86_64, declares a minimum above 12.0, links a library the macOS 12.0
+          # SDK does not have, or imports (non-weak) a symbol that the library it expects it in does not export on 12.0.
+          import os, re, subprocess, sys
+          pkg, sdk = sys.argv[1], sys.argv[2]
+          NM = os.environ.get("NM", "xcrun nm").split()
+          OTOOL = os.environ.get("OTOOL", "xcrun otool").split()
+          run = lambda *a: subprocess.run(a, capture_output=True, text=True, check=True).stdout
+          leaf = lambda path: os.path.basename(path).split(".")[0]   # as nm -m prints it: libSystem, Foundation
+
+          exports, reexports = {}, {}
+          keys = r"(symbols|weak-symbols|thread-local-symbols|objc-classes|objc-eh-types|objc-ivars):\s*\[(.*?)\]"
+          items = lambda body: [x.strip().strip("'\"") for x in body.split(",") if x.strip()]
+          for root, _, files in os.walk(sdk):
+              for f in files:
+                  if not f.endswith(".tbd"): continue
+                  for doc in re.split(r"(?m)^--- ", open(os.path.join(root, f), errors="replace").read()):
+                      name = re.search(r"install-name:\s*'?([^'\n]+)", doc)
+                      if not name: continue
+                      lib = leaf(name.group(1).strip())
+                      have = exports.setdefault(lib, set())
+                      for chunk in re.split(r"(?=- targets:)", doc):
+                          t = re.match(r"- targets:\s*\[(.*?)\]", chunk, re.S)
+                          if not t or "x86_64-macos" not in t.group(1): continue
+                          for body in re.findall(r"libraries:\s*\[(.*?)\]", chunk, re.S):
+                              reexports.setdefault(lib, set()).update(leaf(x) for x in items(body))
+                          for kind, body in re.findall(keys, chunk, re.S):
+                              for s in items(body):
+                                  if kind == "objc-classes": have.update(("_OBJC_CLASS_$_" + s, "_OBJC_METACLASS_$_" + s))
+                                  elif kind == "objc-eh-types": have.add("_OBJC_EHTYPE_$_" + s)
+                                  elif kind == "objc-ivars": have.add("_OBJC_IVAR_$_" + s)
+                                  else: have.add(s)
+
+          def provides(lib, symbol, seen):
+              if lib in seen: return False
+              seen.add(lib)
+              return symbol in exports.get(lib, ()) or any(provides(r, symbol, seen) for r in reexports.get(lib, ()))
+
+          # The checker must tell apart the two errors reported on Monterey (.NET 11 binaries).
+          copy_bytes = "_$s10Foundation12DataProtocolPAAE9copyBytes2toSiSryqd__G_tlF"
+          assert provides("libswiftFoundation", copy_bytes, set()), "SDK parse failed"
+          assert not provides("Foundation", copy_bytes, set()), "Foundation check is blind"
+          assert not provides("libswiftCore", "_swift_getTypeByMangledNameInContext2", set()), "Swift check is blind"
+          assert provides("libSystem", "_malloc", set()), "SDK reexports not followed"
+
+          MAGIC = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"}
+          binaries = []
+          for root, _, files in os.walk(pkg):
+              for f in files:
+                  p = os.path.join(root, f)
+                  with open(p, "rb") as h:
+                      if h.read(4) in MAGIC: binaries.append(p)
+          if not binaries: sys.exit("no Mach-O files found")
+          own_symbols = set()
+          for p in binaries:
+              own_symbols.update(run(*NM, "-gU", "-j", p).split())
+          own = {os.path.basename(p) for p in binaries}
+
+          def version(v): return tuple(int(x) for x in v.split("."))[:2]
+          bad = []
+          for p in binaries:
+              name = os.path.relpath(p, pkg)
+              header = run(*OTOOL, "-hv", p)
+              if "X86_64" not in header or "ARM64" in header: bad.append(f"{name}: not x86_64 only")
+              load = run(*OTOOL, "-l", p)
+              mins = re.findall(r"cmd LC_BUILD_VERSION.*?minos ([\d.]+)", load, re.S) \
+                   + re.findall(r"cmd LC_VERSION_MIN_MACOSX.*?version ([\d.]+)", load, re.S)
+              if not mins: bad.append(f"{name}: no minimum version recorded")
+              elif max(map(version, mins)) > (12, 0): bad.append(f"{name}: requires macOS {mins}")
+              own_id = set(x.strip() for x in run(*OTOOL, "-D", p).splitlines()[1:])
+              for line in run(*OTOOL, "-L", p).splitlines()[1:]:
+                  dep = line.strip().split(" (")[0]
+                  if not dep or dep in own_id or line.rstrip().endswith("weak)") or os.path.basename(dep) in own: continue
+                  if dep.startswith("@rpath/libswift"): dep = "/usr/lib/swift/" + os.path.basename(dep)
+                  if dep.startswith("@"): bad.append(f"{name}: missing bundled library {dep}")
+                  elif leaf(dep) not in exports: bad.append(f"{name}: {dep} is not in macOS 12.0")
+              missing = []
+              for line in run(*NM, "-m", "-u", p).splitlines():
+                  m = re.search(r"\(undefined[^)]*\) (.*?external) (\S+)(?: \(from ([^)]+)\))?", line)
+                  if not m or "weak" in m.group(1): continue
+                  symbol, lib = m.group(2), m.group(3)
+                  if symbol in own_symbols: continue
+                  if lib in exports: found = provides(lib, symbol, set())
+                  else: found = any(symbol in s for s in exports.values())   # flat lookup
+                  if not found: missing.append(f"{symbol} (from {lib})")
+              bad += [f"{name}: not in macOS 12.0: {s}" for s in missing[:20]]
+              print(f"{name}: minos {', '.join(mins)}, missing symbols {len(missing)}")
+          if bad: sys.exit("\n".join(["NOT COMPATIBLE with macOS 12.0:"] + bad))
+          print(f"OK: {len(binaries)} binaries")
+          PY
+          python3 "$RUNNER_TEMP/check.py" "$RUNNER_TEMP/pkg/HPEngine-osx-x64" "$RUNNER_TEMP/sdk/MacOSX12.0.sdk"
+
+      - name: Compile the Metal shaders for macOS 12
+        run: |
+          n=0
+          for f in hpengine/shaders/*.msl hpengine/Hud/shaders/*.msl hpengine/Hp3/shaders/*.msl; do
+            xcrun -sdk macosx metal -x metal -std=macos-metal2.4 -target air64-apple-macos12.0 -c "$f" -o "$RUNNER_TEMP/shader.air"
+            n=$((n + 1))
+          done
+          echo "compiled $n shaders"
+
+      - name: Start HP1Setup once (exercises the Apple crypto library and SHA-1)
+        run: |
+          S="$RUNNER_TEMP/pkg/HPEngine-osx-x64/HP1Setup"
+          "$S" --check-manifests
+          F="$RUNNER_TEMP/fake"
+          mkdir -p "$F/System" "$F/Maps"
+          for f in Engine.dll Core.dll Render.dll hgame.u Default.ini Startup.int; do echo x > "$F/System/$f"; done
+          echo x > "$F/Maps/PrivetDr.unr"
+          rc=0; out=$("$S" --game hp2 --dest "$RUNNER_TEMP/fakedest" "$F") || rc=$?
+          echo "$out"
+          [ "$rc" = 2 ]   # a fake game is refused with a message, not a crash
+
+      - name: Make the package
+        run: |
+          D="$RUNNER_TEMP/HPEngine-Monterey"
+          mkdir -p "$D"
+          cp -R "$RUNNER_TEMP/pkg/HPEngine-osx-x64" "$D/HPEngine"
+          cp LICENSE "$D/LICENSE.txt"
+
+          cat > "$D/common.sh" <<'SH'
+          HERE=$(cd "$(dirname "$0")" && pwd)
+          ENGINE="$HERE/HPEngine"
+          DATA="$HOME/Library/Application Support/HPEngine"
+          finish() { echo; read -r -p "Naciśnij Enter, aby zamknąć. " _; exit "${1:-0}"; }
+
+          install_game() {   # install_game hp1|hp2|hp3 <destination> [source]
+            local game=$1 dest=$2 src=${3:-} lang= out rc
+            if [ -z "$src" ]; then
+              src=$(osascript -e 'POSIX path of (choose folder with prompt "Wybierz folder gry skopiowany z Windowsa (zawiera System i Maps)")') || finish 1
+            fi
+            while true; do
+              out=$(mktemp)
+              "$ENGINE/HP1Setup" --game "$game" --dest "$dest" ${lang:+--language "$lang"} "$src" | tee "$out"
+              rc=${PIPESTATUS[0]}
+              if grep -q '^ERROR choose_language' "$out" && [ -z "$lang" ]; then
+                rm -f "$out"; read -r -p "Wpisz kod języka z listy LANGUAGE powyżej: " lang; continue
+              fi
+              rm -f "$out"; break
+            done
+            [ "$rc" = 0 ] && echo "Gra zainstalowana." || echo "Instalacja nieudana (kod $rc)."
+            finish "$rc"
+          }
+
+          run_engine() {
+            "$ENGINE/HPEngine" "$@"; rc=$?
+            [ "$rc" = 0 ] || { echo "HPEngine zakończył się z kodem $rc."; finish "$rc"; }
+          }
+          SH
+
+          script() { { echo '#!/bin/bash'; echo '. "$(dirname "$0")/common.sh"'; cat; } > "$D/$1"; chmod +x "$D/$1"; }
+
+          script "Zainstaluj HP1.command" <<'SH'
+          install_game hp1 "$DATA/game" "${1:-}"
+          SH
+          script "Zainstaluj HP2.command" <<'SH'
+          install_game hp2 "$DATA/HP2Data/game" "${1:-}"
+          SH
+          script "Zainstaluj HP3.command" <<'SH'
+          install_game hp3 "$DATA/HP3Data/game" "${1:-}"
+          SH
+          script "Graj HP1.command" <<'SH'
+          run_engine --root "$DATA/game"
+          SH
+          script "Graj HP3.command" <<'SH'
+          run_engine --root "$DATA/HP3Data/game" --hp3-data "$DATA/HP3Data"
+          SH
+          # HP2's main menu was a Windows dialog; upstream replaces it in the Launcher, so this script asks instead.
+          script "Graj HP2.command" <<'SH'
+          ROOT="$DATA/HP2Data/game"; SAVES="$DATA/HP2Data/Save"
+          [ -d "$ROOT/System" ] || { echo "Najpierw uruchom: Zainstaluj HP2.command"; finish 1; }
+          list=""
+          for n in 1 2 3 4 5 6; do
+            state="pusty"; [ -s "$SAVES/Slot$n/save0.hp1sav" ] && state="zapisana gra"
+            list="$list${list:+,}\"$n - $state\""
+          done
+          what=$(osascript -e 'choose from list {"Nowa gra", "Wczytaj"} with title "Harry Potter 2" default items {"Wczytaj"}')
+          [ "$what" = false ] && exit 0
+          slot=$(osascript -e "choose from list {$list} with title \"Harry Potter 2\" with prompt \"Slot zapisu\"")
+          [ "$slot" = false ] && exit 0
+          n=${slot%% *}
+          mkdir -p "$SAVES/Slot$n"
+          if [ "$what" = "Nowa gra" ]; then
+            if [ -s "$SAVES/Slot$n/save0.hp1sav" ]; then
+              mv "$SAVES/Slot$n" "$SAVES/Slot$n-kopia-$(date +%Y%m%d-%H%M%S)"   # keep the old game
+              mkdir -p "$SAVES/Slot$n"
+            fi
+            cmdline="PrivetDr.unr  -SAVESLOT=$n"
+          else
+            [ -s "$SAVES/Slot$n/save0.hp1sav" ] || { echo "Slot $n jest pusty."; finish 1; }
+            cmdline=" -LOADGAME=0  -SAVESLOT=$n"
+          fi
+          run_engine --root "$ROOT" --hp2-savedir "$SAVES" --hp2-cmdline "$cmdline"
+          SH
+
+          for f in "$D"/*.command "$D/common.sh"; do bash -n "$f"; done
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/HPEngine-Monterey-x64.tar.gz" HPEngine-Monterey
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HPEngine-Monterey-x64
+          path: ${{ runner.temp }}/HPEngine-Monterey-x64.tar.gz
           if-no-files-found: error
